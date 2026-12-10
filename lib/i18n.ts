@@ -66,6 +66,14 @@ const es = {
   expand: "Expandir lista",
   collapse: "Contraer lista",
   photoAlt: "Foto del reporte",
+  globalView: "Vista global",
+  view2d: "Vista 2D",
+  view3d: "Vista 3D",
+  mapStyle: "Estilo de mapa",
+  styleSatellite: "Satélite 3D",
+  styleNight: "Noche 3D",
+  styleLight: "2D ligero",
+  close: "Cerrar",
 };
 
 const en: typeof es = {
@@ -132,6 +140,14 @@ const en: typeof es = {
   expand: "Expand list",
   collapse: "Collapse list",
   photoAlt: "Report photo",
+  globalView: "Global view",
+  view2d: "2D view",
+  view3d: "3D view",
+  mapStyle: "Map style",
+  styleSatellite: "Satellite 3D",
+  styleNight: "Night 3D",
+  styleLight: "Light 2D",
+  close: "Close",
 };
 
 export const DICT = { es, en };
