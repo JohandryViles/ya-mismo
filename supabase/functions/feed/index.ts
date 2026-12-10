@@ -1,6 +1,11 @@
 // Ya Mismo · feed público de datos abiertos.
-// GET /functions/v1/feed?bbox=minLng,minLat,maxLng,maxLat[&service=water|power]
+// GET /functions/v1/feed?bbox=minLng,minLat,maxLng,maxLat[&service=<categoría>]
 // Devuelve los cortes activos (opcionalmente dentro de un bbox) en JSON, sin clave.
+
+const SERVICES = new Set([
+  "water", "power", "internet", "crash", "injury", "road", "blocked", "tree",
+  "flood", "landslide", "quake", "cables", "fire",
+]);
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -53,7 +58,7 @@ Deno.serve(async (req) => {
   }
   const service = url.searchParams.get("service");
   if (service) {
-    if (service !== "water" && service !== "power") return json({ error: "service debe ser water o power" }, 400);
+    if (!SERVICES.has(service)) return json({ error: `service debe ser uno de: ${[...SERVICES].join(", ")}` }, 400);
     params.set("service", `eq.${service}`);
   }
   if (url.searchParams.get("include_demo") === "false") params.set("is_demo", "eq.false");

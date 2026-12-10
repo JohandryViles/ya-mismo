@@ -20,6 +20,10 @@ type Filter = "all" | Service;
 const DAY_MS = 24 * 3600 * 1000;
 const BUCKET = "outage-photos";
 
+// Esta versión solo sabe mostrar agua y luz: ignora categorías nuevas de la base.
+const KNOWN_SERVICES = new Set(["water", "power"]);
+const isKnown = (o: Outage) => KNOWN_SERVICES.has(o.service);
+
 function sortOutages(list: Outage[]) {
   return [...list].sort((a, b) => b.created_at.localeCompare(a.created_at));
 }
@@ -111,7 +115,7 @@ export default function YaMismoApp() {
       .limit(500)
       .then(({ data, error }) => {
         if (error) toast.error(tRef.current.loadError);
-        setOutages(data ?? []);
+        setOutages((data ?? []).filter(isKnown));
         setLoading(false);
       });
   }, []);
@@ -124,12 +128,14 @@ export default function YaMismoApp() {
         const tt = tRef.current;
         if (payload.eventType === "INSERT") {
           const o = payload.new as Outage;
+          if (!isKnown(o)) return;
           setOutages((prev) => upsert(prev, o));
           toast(tt.toastNew(o.service as Service, o.place_label || tt.someZone), {
             icon: <Icon name={o.service === "water" ? "water" : "power"} className={o.service === "water" ? "text-sky-400" : "text-amber-400"} />,
           });
         } else if (payload.eventType === "UPDATE") {
           const o = payload.new as Outage;
+          if (!isKnown(o)) return;
           setOutages((prev) => {
             const old = prev.find((p) => p.id === o.id);
             if (old?.status === "active" && o.status === "restored") {
