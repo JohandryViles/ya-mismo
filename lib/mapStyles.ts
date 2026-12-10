@@ -3,6 +3,7 @@ import type { StyleSpecification } from "maplibre-gl";
 export type MapStyleId = "satellite" | "night" | "light";
 
 export const OFM_DARK = "https://tiles.openfreemap.org/styles/dark";
+export const OFM_LIGHT = "https://tiles.openfreemap.org/styles/positron";
 export const OFM_PLANET = "https://tiles.openfreemap.org/planet";
 export const OFM_GLYPHS = "https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf";
 export const ESRI_IMAGERY =

@@ -1,13 +1,14 @@
 "use client";
 
 import dynamic from "next/dynamic";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
 import { Toaster, toast } from "sonner";
 import { ensureSession, supabase, OUTAGE_COLUMNS, type Outage } from "@/lib/supabase";
-import type { MapApi } from "./MapView";
 import { formatDuration } from "@/lib/time";
-import { DICT, detectLang, type Dict, type Lang } from "@/lib/i18n";
+import { DICT, catText, detectLang, detectTheme, type Dict, type Lang, type Theme } from "@/lib/i18n";
 import { groupByCell, cellKey } from "@/lib/cells";
+import { CATEGORIES, CATEGORY_IDS, GROUPS, categoryColor, categoryOf, type CategoryId, type Group } from "@/lib/categories";
+import type { MapApi } from "./MapView";
 import Icon from "./Icon";
 
 const MapView = dynamic(() => import("./MapView"), {
@@ -15,8 +16,7 @@ const MapView = dynamic(() => import("./MapView"), {
   loading: () => <div className="ym-skeleton absolute inset-0" aria-hidden />,
 });
 
-type Service = "water" | "power";
-type Filter = "all" | Service;
+type Filter = "all" | Group;
 const DAY_MS = 24 * 3600 * 1000;
 const BUCKET = "outage-photos";
 
@@ -57,18 +57,38 @@ async function toJpeg(file: File): Promise<Blob> {
   );
 }
 
+/** Línea de estado según el tipo: servicio caído ("desde hace…") o incidente ("hace…"). */
+function statusLine(t: Dict, o: Outage, now: number) {
+  const cat = categoryOf(o.service);
+  const c = catText(t, o.service);
+  const outage = cat.kind === "outage";
+  const since = new Date(o.created_at).getTime();
+  if (o.status === "restored") {
+    return t.restoredLine(c, outage, formatDuration(new Date(o.restored_at ?? now).getTime() - since));
+  }
+  return t.activeLine(c, outage, formatDuration(now - since));
+}
+
+const colorVar = (o: Pick<Outage, "service" | "status">) =>
+  ({ color: categoryColor(o.service, o.status === "restored") }) as CSSProperties;
+
 export default function YaMismoApp() {
-  // Idioma: el elegido, el guardado o el del navegador (en el servidor, español)
-  const detected = useSyncExternalStore(noopSubscribe, detectLang, () => "es" as Lang);
+  // Idioma y tema: el elegido, el guardado o el del sistema (en el servidor: español y oscuro)
+  const detectedLang = useSyncExternalStore(noopSubscribe, detectLang, () => "es" as Lang);
+  const detectedTheme = useSyncExternalStore(noopSubscribe, detectTheme, () => "dark" as Theme);
   const [chosenLang, setLang] = useState<Lang | null>(null);
-  const lang = chosenLang ?? detected;
+  const [chosenTheme, setTheme] = useState<Theme | null>(null);
+  const lang = chosenLang ?? detectedLang;
+  const theme = chosenTheme ?? detectedTheme;
   const t = DICT[lang];
+
   const [outages, setOutages] = useState<Outage[]>([]);
   const [loading, setLoading] = useState(true);
   const [api, setApi] = useState<MapApi | null>(null);
   const [expanded, setExpanded] = useState(false);
   const [reporting, setReporting] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [category, setCategory] = useState<CategoryId | null>(null);
   const [placeLabel, setPlaceLabel] = useState("");
   const [note, setNote] = useState("");
   const [photo, setPhoto] = useState<File | null>(null);
@@ -80,10 +100,12 @@ export default function YaMismoApp() {
   const touchY = useRef<number | null>(null);
   const pinRef = useRef<HTMLDivElement | null>(null);
   const tRef = useRef(t);
+
   useEffect(() => {
     tRef.current = t;
     document.documentElement.lang = lang;
-  }, [t, lang]);
+    document.documentElement.dataset.theme = theme;
+  }, [t, lang, theme]);
 
   // Sesión existente (sin crear una nueva al cargar)
   useEffect(() => {
@@ -100,7 +122,7 @@ export default function YaMismoApp() {
     return { x: r.left - m.left, y: r.top - m.top };
   }, [api]);
 
-  // Carga inicial: activos + resueltos de las últimas 24 h
+  // Carga inicial: solo las columnas que se muestran; activos + resueltos de las últimas 24 h
   useEffect(() => {
     const since = new Date(new Date().getTime() - DAY_MS).toISOString();
     supabase
@@ -136,12 +158,17 @@ export default function YaMismoApp() {
           }
           const o = c.new as Outage;
           const old = list.find((p) => p.id === o.id);
+          const ct = catText(tt, o.service);
+          const place = o.place_label || tt.someZone;
           if (c.eventType === "INSERT" && !old) {
-            toast(tt.toastNew(o.service as Service, o.place_label || tt.someZone), {
-              icon: <Icon name={o.service as Service} className={o.service === "water" ? "text-cyan-300" : "text-amber-300"} />,
+            toast(tt.toastNew(ct.label, place), {
+              icon: <Icon name={categoryOf(o.service).icon} size={18} />,
+              style: colorVar(o),
             });
           } else if (c.eventType === "UPDATE" && old?.status === "active" && o.status === "restored") {
-            toast.success(tt.toastBack(o.service as Service, o.place_label || tt.someZone));
+            toast(ct.back ? tt.toastServiceBack(ct.back, place) : tt.toastBack(ct.label, place), {
+              icon: <Icon name="restored" size={18} className="text-ok" />,
+            });
           }
           list = upsert(list, o);
         }
@@ -172,12 +199,13 @@ export default function YaMismoApp() {
   const active = useMemo(() => outages.filter((o) => o.status === "active"), [outages]);
   const waterCount = active.filter((o) => o.service === "water").length;
   const powerCount = active.filter((o) => o.service === "power").length;
+  const incidentCount = active.filter((o) => categoryOf(o.service).kind === "incident").length;
 
   const visible = useMemo(
     () =>
       outages.filter(
         (o) =>
-          (filter === "all" || o.service === filter) &&
+          (filter === "all" || categoryOf(o.service).group === filter) &&
           (o.status === "active" ||
             (showResolved && o.restored_at && now - new Date(o.restored_at).getTime() < DAY_MS)),
       ),
@@ -229,8 +257,8 @@ export default function YaMismoApp() {
     }
   }
 
-  async function report(service: Service) {
-    if (!api || busy) return;
+  async function report() {
+    if (!api || busy || !category) return;
     setBusy(true);
     try {
       const session = await ensureSession();
@@ -253,24 +281,26 @@ export default function YaMismoApp() {
       const { data, error } = await supabase
         .from("outages")
         .insert({
-          service,
+          service: category,
           lat: c.lat,
           lng: c.lng,
           place_label: placeLabel.trim() || null,
           note: note.trim() || null,
           photo_path,
         })
-        .select()
+        .select(OUTAGE_COLUMNS)
         .single();
       if (error) throw error;
       setOutages((prev) => upsert(prev, data));
-      toast.success(t.reported(service));
+      toast.success(t.reported(catText(t, category).label));
+      const group = CATEGORIES[category].group;
       setReporting(false);
+      setCategory(null);
       setPlaceLabel("");
       setNote("");
       setPhoto(null);
       setSelectedId(data.id);
-      setFilter((f) => (f === "all" || f === service ? f : "all"));
+      setFilter((f) => (f === "all" || f === group ? f : "all"));
     } catch (err) {
       toast.error(errorMessage(err, t));
     } finally {
@@ -279,7 +309,7 @@ export default function YaMismoApp() {
   }
 
   async function updateOwn(o: Outage, patch: { status?: string; note?: string | null; place_label?: string | null }, msg: string) {
-    const { data, error } = await supabase.from("outages").update(patch).eq("id", o.id).select().single();
+    const { data, error } = await supabase.from("outages").update(patch).eq("id", o.id).select(OUTAGE_COLUMNS).single();
     if (error) return toast.error(errorMessage(error, t)), false;
     setOutages((prev) => upsert(prev, data));
     toast.success(msg);
@@ -293,6 +323,7 @@ export default function YaMismoApp() {
     // La foto se borra después del reporte; si falla, el reporte ya no la referencia.
     if (o.photo_path) await supabase.storage.from(BUCKET).remove([o.photo_path]);
     setOutages((prev) => prev.filter((p) => p.id !== o.id));
+    if (selectedId === o.id) setSelectedId(null);
     toast.success(t.deleted);
   }
 
@@ -302,15 +333,22 @@ export default function YaMismoApp() {
     setLang(next);
   }
 
+  function switchTheme() {
+    const next: Theme = theme === "dark" ? "light" : "dark";
+    localStorage.setItem("ym-theme", next);
+    setTheme(next);
+  }
+
   const sheetOpen = expanded || reporting;
 
   return (
-    <div className="relative h-dvh overflow-hidden bg-[#0a0e14]">
-      <Toaster theme="dark" position="top-center" richColors closeButton />
+    <div className="relative h-dvh overflow-hidden bg-bg text-fg">
+      <Toaster theme={theme} position="top-center" closeButton />
 
       {/* Mapa a pantalla completa */}
       <MapView
         t={t}
+        theme={theme}
         outages={visible}
         selectedId={selectedId}
         onReady={setApi}
@@ -331,7 +369,7 @@ export default function YaMismoApp() {
         )}
         controls={
           <button onClick={locateMe} className="ym-glass ym-ctrl" aria-label={t.myArea} title={t.myArea}>
-            <Icon name="locate" size={20} className="text-cyan-300" />
+            <Icon name="locate" size={20} className="text-accent" />
             <span className="hidden md:inline">{t.myArea}</span>
           </button>
         }
@@ -340,33 +378,47 @@ export default function YaMismoApp() {
       {/* Barra superior */}
       <header className="ym-glass absolute left-2 right-2 top-2 z-[20] px-4 py-2 md:left-3 md:right-[404px] md:top-3">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-          <h1 className="text-lg font-extrabold tracking-tight">
-            Ya <span className="text-cyan-300">Mis</span>
-            <span className="text-amber-300">mo</span>
+          <h1 className="text-lg font-semibold tracking-tight">
+            Ya <span className="text-accent">Mismo</span>
           </h1>
-          <span className="hidden text-sm text-slate-400 lg:inline">{t.tagline}</span>
-          <span className="flex items-center gap-1 rounded-full bg-red-500/15 px-2 py-0.5 text-[11px] font-bold text-red-400">
-            <span className="ym-live-dot inline-block h-2 w-2 rounded-full bg-red-500" /> {t.live}
+          <span className="hidden text-sm text-muted lg:inline">{t.tagline}</span>
+          <span className="flex items-center gap-1.5 rounded-full bg-tint-2 px-2 py-0.5 text-[10px] font-semibold tracking-wider text-muted">
+            <span className="ym-live-dot inline-block h-1.5 w-1.5 rounded-full bg-[#e07a6f]" /> {t.live}
           </span>
-          <span className="ml-auto flex items-center gap-1.5 text-sm font-medium tabular-nums">
-            <Icon name="water" size={17} className="text-cyan-300" /> {waterCount}
-            <span className="hidden sm:inline">{t.noWater}</span>
-            <span className="text-slate-600">·</span>
-            <Icon name="power" size={17} className="text-amber-300" /> {powerCount}
-            <span className="hidden sm:inline">{t.noPower}</span>
+          <span className="ml-auto flex items-center gap-2 text-sm tabular-nums text-muted">
+            <span className="flex items-center gap-1" title={catText(t, "water").label}>
+              <Icon name="water" size={16} className="text-[var(--cat-water)]" /> {waterCount}
+            </span>
+            <span className="flex items-center gap-1" title={catText(t, "power").label}>
+              <Icon name="power" size={16} className="text-[var(--cat-power)]" /> {powerCount}
+            </span>
+            <span className="flex items-center gap-1" title={t.incidents}>
+              <Icon name="incidents" size={16} className="text-[var(--cat-crash)]" /> {incidentCount}
+              <span className="hidden sm:inline">{t.incidents}</span>
+            </span>
           </span>
-          <button
-            onClick={switchLang}
-            aria-label="Cambiar idioma / Change language"
-            className="flex items-center gap-1 rounded-full px-2 py-1 text-xs font-semibold text-slate-300 ring-1 ring-white/10 hover:bg-white/10"
-          >
-            <Icon name="lang" size={14} />
-            <span className={lang === "es" ? "text-white" : "text-slate-500"}>ES</span>
-            <span className="text-slate-600">/</span>
-            <span className={lang === "en" ? "text-white" : "text-slate-500"}>EN</span>
-          </button>
+          <div className="flex items-center gap-1">
+            <button
+              onClick={switchTheme}
+              aria-label={theme === "dark" ? t.themeToLight : t.themeToDark}
+              title={theme === "dark" ? t.themeToLight : t.themeToDark}
+              className="flex h-7 w-7 items-center justify-center rounded-full text-muted ring-1 ring-line hover:bg-tint-2 hover:text-fg"
+            >
+              <Icon name={theme === "dark" ? "sun" : "moon"} size={15} />
+            </button>
+            <button
+              onClick={switchLang}
+              aria-label="Cambiar idioma / Change language"
+              className="flex h-7 items-center gap-1 rounded-full px-2 text-xs font-medium text-muted ring-1 ring-line hover:bg-tint-2"
+            >
+              <Icon name="lang" size={14} />
+              <span className={lang === "es" ? "text-fg" : "text-subtle"}>ES</span>
+              <span className="text-subtle">/</span>
+              <span className={lang === "en" ? "text-fg" : "text-subtle"}>EN</span>
+            </button>
+          </div>
         </div>
-        <p className="mt-0.5 text-[11px] leading-snug text-slate-400">
+        <p className="mt-0.5 text-[11px] leading-snug text-muted">
           <span className="lg:hidden">{t.tagline} · </span>
           {t.origin}
         </p>
@@ -379,7 +431,11 @@ export default function YaMismoApp() {
             <span className="ym-pin-shadow" />
             <div className="absolute bottom-0 left-0 flex -translate-x-1/2 flex-col items-center">
               <span className="ym-glass mb-1 whitespace-nowrap px-2 py-0.5 text-[11px]">{t.moveMap}</span>
-              <Icon name="pin" size={46} className="ym-pin-bounce text-red-400 drop-shadow-[0_4px_6px_rgba(0,0,0,0.6)]" />
+              <Icon
+                name="pin"
+                size={46}
+                className="ym-pin-bounce drop-shadow-[0_4px_6px_rgba(0,0,0,0.45)]"
+              />
             </div>
           </div>
         </div>
@@ -392,7 +448,7 @@ export default function YaMismoApp() {
             setExpanded(true);
             setSelectedId(null);
           }}
-          className={`fixed left-1/2 z-[40] flex -translate-x-1/2 items-center gap-2 whitespace-nowrap rounded-full bg-gradient-to-r from-cyan-400 to-amber-400 px-5 py-3 text-sm font-bold text-slate-950 shadow-xl ring-2 ring-black/40 md:absolute md:bottom-6 md:left-[calc((100%-392px)/2)] ${
+          className={`fixed left-1/2 z-[40] flex -translate-x-1/2 items-center gap-2 whitespace-nowrap rounded-full bg-fg px-5 py-3 text-sm font-semibold text-bg shadow-lg transition hover:opacity-90 md:absolute md:bottom-6 md:left-[calc((100%-392px)/2)] ${
             expanded ? "bottom-4" : "bottom-[165px]"
           }`}
         >
@@ -403,8 +459,8 @@ export default function YaMismoApp() {
       {/* Panel: hoja inferior (móvil) / lateral flotante (portátil) */}
       <aside
         data-expanded={sheetOpen}
-        className={`ym-sheet ym-glass-panel fixed inset-x-0 bottom-0 z-[30] flex flex-col rounded-t-2xl md:absolute md:inset-x-auto md:bottom-3 md:right-3 md:top-3 md:h-auto md:max-h-none md:w-[380px] md:rounded-2xl ${
-          reporting ? "max-h-[64dvh]" : "h-[70dvh]"
+        className={`ym-sheet ym-glass-panel fixed inset-x-0 bottom-0 z-[30] flex flex-col md:absolute md:inset-x-auto md:bottom-3 md:right-3 md:top-3 md:h-auto md:max-h-none md:w-[380px] ${
+          reporting ? "max-h-[66dvh]" : "h-[70dvh]"
         }`}
       >
         <button
@@ -423,13 +479,15 @@ export default function YaMismoApp() {
           }}
           className="flex w-full justify-center py-2 md:hidden"
         >
-          <span className="h-1.5 w-10 rounded-full bg-white/25" />
+          <span className="h-1 w-10 rounded-full bg-tint-3" />
         </button>
 
         {reporting ? (
           <ReportForm
             t={t}
             busy={busy}
+            category={category}
+            setCategory={setCategory}
             placeLabel={placeLabel}
             note={note}
             photo={photo}
@@ -438,51 +496,49 @@ export default function YaMismoApp() {
             setPhoto={setPhoto}
             onReport={report}
             onLocate={locateMe}
-            onCancel={() => setReporting(false)}
+            onCancel={() => {
+              setReporting(false);
+              setCategory(null);
+            }}
           />
         ) : (
           <>
             <div className="px-4 pb-2 md:pt-4">
               <div className="flex items-baseline justify-between">
-                <h2 className="text-sm font-bold uppercase tracking-wide text-slate-300">
+                <h2 className="text-xs font-semibold uppercase tracking-wider text-muted">
                   {showResolved ? t.outages : t.activeOutages}
                 </h2>
-                <span className="text-xs text-slate-500">
+                <span className="text-xs text-subtle">
                   {visible.length} {t.onMap}
                 </span>
               </div>
-              <div className="mt-2 flex items-center gap-2">
-                <div className="flex rounded-xl bg-black/30 p-0.5 text-xs font-medium">
-                  {(["all", "water", "power"] as Filter[]).map((f) => (
-                    <button
-                      key={f}
-                      onClick={() => setFilter(f)}
-                      className={`flex items-center gap-1 rounded-[10px] px-2.5 py-1 ${
-                        filter === f ? "bg-white/15 text-white" : "text-slate-400 hover:text-white"
-                      }`}
-                    >
-                      {f !== "all" && (
-                        <Icon name={f} size={14} className={f === "water" ? "text-cyan-300" : "text-amber-300"} />
-                      )}
-                      {f === "all" ? t.filterAll : f === "water" ? t.filterWater : t.filterPower}
-                    </button>
-                  ))}
-                </div>
-                <label className="ml-auto flex cursor-pointer items-center gap-1.5 text-[11px] leading-tight text-slate-400">
-                  <input
-                    type="checkbox"
-                    checked={showResolved}
-                    onChange={(e) => setShowResolved(e.target.checked)}
-                    className="peer sr-only"
-                  />
-                  <span className="relative h-4 w-7 shrink-0 rounded-full bg-white/15 transition peer-checked:bg-emerald-500 after:absolute after:left-0.5 after:top-0.5 after:h-3 after:w-3 after:rounded-full after:bg-white after:transition peer-checked:after:translate-x-3" />
-                  <span className="max-w-[120px]">{t.showResolved}</span>
-                </label>
+              <div className="mt-2 flex gap-1 overflow-x-auto rounded-xl bg-tint p-0.5 text-xs font-medium">
+                {(["all", ...GROUPS] as Filter[]).map((f) => (
+                  <button
+                    key={f}
+                    onClick={() => setFilter(f)}
+                    className={`flex-1 whitespace-nowrap rounded-[10px] px-2.5 py-1.5 transition ${
+                      filter === f ? "bg-tint-3 text-fg" : "text-muted hover:text-fg"
+                    }`}
+                  >
+                    {f === "all" ? t.filterAll : t.groupsShort[f]}
+                  </button>
+                ))}
               </div>
+              <label className="mt-2 flex cursor-pointer items-center gap-2 text-[11px] text-muted">
+                <input
+                  type="checkbox"
+                  checked={showResolved}
+                  onChange={(e) => setShowResolved(e.target.checked)}
+                  className="peer sr-only"
+                />
+                <span className="relative h-4 w-7 shrink-0 rounded-full bg-tint-3 transition peer-checked:bg-ok after:absolute after:left-0.5 after:top-0.5 after:h-3 after:w-3 after:rounded-full after:bg-white after:transition peer-checked:after:translate-x-3" />
+                {t.showResolved}
+              </label>
             </div>
             <ul className="min-h-0 flex-1 space-y-2 overflow-y-auto px-3 pb-20 md:pb-4">
-              {loading && <li className="px-1 text-sm text-slate-400">{t.loading}</li>}
-              {!loading && visible.length === 0 && <li className="px-1 text-sm text-slate-400">{t.empty}</li>}
+              {loading && <li className="px-1 text-sm text-muted">{t.loading}</li>}
+              {!loading && visible.length === 0 && <li className="px-1 text-sm text-muted">{t.empty}</li>}
               {visible.map((o) => (
                 <OutageItem
                   key={o.id}
@@ -510,6 +566,18 @@ export default function YaMismoApp() {
   );
 }
 
+function ResolveButton({ t, o, onClick }: { t: Dict; o: Outage; onClick: (e: React.MouseEvent) => void }) {
+  const outage = categoryOf(o.service).kind === "outage";
+  return (
+    <button
+      onClick={onClick}
+      className="flex flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-ok-soft px-2 py-1.5 text-[13px] font-medium text-ok hover:opacity-80"
+    >
+      <Icon name="checkCircle" size={15} /> {outage ? t.itsBack : t.resolved}
+    </button>
+  );
+}
+
 function PopupCard({
   t,
   o,
@@ -527,55 +595,50 @@ function PopupCard({
   onMarkBack: () => void;
   onClose: () => void;
 }) {
-  const service = o.service as Service;
+  const cat = categoryOf(o.service);
   const restored = o.status === "restored";
-  const color = restored ? "text-emerald-300" : service === "water" ? "text-cyan-300" : "text-amber-300";
   return (
-    <div className="w-[260px] p-3 text-slate-100">
-      <div className="flex items-start gap-2">
-        <Icon name={restored ? "restored" : service} size={24} className={color} />
+    <div className="w-[280px] p-3">
+      <div className="flex items-start gap-2.5">
+        <span
+          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-tint-2"
+          style={colorVar(o)}
+        >
+          <Icon name={restored ? "restored" : cat.icon} size={20} />
+        </span>
         <div className="min-w-0 flex-1">
-          <p className="truncate font-semibold">{o.place_label || t.unnamed}</p>
-          <p className={`text-sm ${color}`}>{outageTimeText(t, o, now)}</p>
+          <p className="truncate font-medium">{o.place_label || t.unnamed}</p>
+          <p className="text-sm" style={colorVar(o)}>
+            {statusLine(t, o, now)}
+          </p>
         </div>
-        <button onClick={onClose} aria-label={t.close} className="rounded-xl p-1 text-slate-400 hover:bg-white/10 hover:text-white">
+        <button onClick={onClose} aria-label={t.close} className="rounded-lg p-1 text-muted hover:bg-tint-2 hover:text-fg">
           <Icon name="close" size={16} />
         </button>
       </div>
-      <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-slate-400">
+      <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-muted">
         <span className="flex items-center gap-1">
           <Icon name="users" size={15} /> {o.confirm_count} {t.confirmations}
         </span>
-        {o.is_demo && <span className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] uppercase">{t.demo}</span>}
-        {mine && <span className="rounded bg-cyan-400/20 px-1.5 py-0.5 text-[10px] uppercase text-cyan-300">{t.mine}</span>}
+        {o.is_demo && <span className="rounded bg-tint-2 px-1.5 py-0.5 text-[10px] uppercase">{t.demo}</span>}
+        {mine && <span className="rounded bg-accent-soft px-1.5 py-0.5 text-[10px] uppercase text-accent">{t.mine}</span>}
       </div>
+      {o.note && <p className="mt-1.5 line-clamp-3 text-sm text-muted">“{o.note}”</p>}
       {!restored && (
         <div className="mt-2.5 flex gap-2">
           {!mine && (
             <button
               onClick={() => onVote("confirm")}
-              className="flex flex-1 items-center justify-center gap-1 rounded-xl bg-white/10 px-2 py-1.5 text-sm font-medium hover:bg-white/20"
+              className="flex flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-xl bg-tint-2 px-2 py-1.5 text-[13px] font-medium hover:bg-tint-3"
             >
               <Icon name="plus" size={15} /> {t.meToo}
             </button>
           )}
-          <button
-            onClick={() => (mine ? onMarkBack() : onVote("restored"))}
-            className="flex flex-1 items-center justify-center gap-1 rounded-xl bg-emerald-500/20 px-2 py-1.5 text-sm font-medium text-emerald-300 hover:bg-emerald-500/30"
-          >
-            <Icon name="checkCircle" size={15} /> {t.itsBack}
-          </button>
+          <ResolveButton t={t} o={o} onClick={() => (mine ? onMarkBack() : onVote("restored"))} />
         </div>
       )}
     </div>
   );
-}
-
-function outageTimeText(t: Dict, o: Outage, now: number) {
-  const since = new Date(o.created_at).getTime();
-  return o.status === "restored"
-    ? `${t.backAfter} ${formatDuration(new Date(o.restored_at ?? now).getTime() - since)}`
-    : `${o.service === "water" ? t.sinceWater : t.sincePower} ${formatDuration(now - since)}`;
 }
 
 function OutageItem({
@@ -606,9 +669,8 @@ function OutageItem({
   const [editing, setEditing] = useState(false);
   const [editPlace, setEditPlace] = useState(o.place_label ?? "");
   const [editNote, setEditNote] = useState(o.note ?? "");
-  const service = o.service as Service;
+  const cat = categoryOf(o.service);
   const restored = o.status === "restored";
-  const timeText = outageTimeText(t, o, now);
   const stop = (fn: () => void) => (e: React.MouseEvent) => {
     e.stopPropagation();
     fn();
@@ -618,42 +680,38 @@ function OutageItem({
     <li
       onClick={onSelect}
       className={`cursor-pointer rounded-2xl border p-3 transition ${
-        selected ? "border-cyan-300/50 bg-white/10" : "border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.06]"
-      } ${restored ? "opacity-80" : ""}`}
+        selected ? "border-accent/40 bg-tint-2" : "border-line bg-tint hover:bg-tint-2"
+      } ${restored ? "opacity-75" : ""}`}
     >
       <div className="flex items-start gap-3">
         <span
-          className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full ${
-            restored ? "bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-400/40" : service === "water" ? "bg-cyan-500/15 text-cyan-300 ring-1 ring-cyan-400/40" : "bg-amber-500/15 text-amber-300 ring-1 ring-amber-400/40"
-          }`}
+          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-tint-2"
+          style={colorVar(o)}
         >
-          <Icon name={restored ? "restored" : service} size={20} />
+          <Icon name={cat.icon} size={20} />
         </span>
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-1.5">
-            <p className="truncate font-semibold">{o.place_label || t.unnamed}</p>
+            <p className="truncate font-medium">{o.place_label || t.unnamed}</p>
             {o.is_demo && (
-              <span className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] font-medium uppercase text-slate-400">{t.demo}</span>
+              <span className="rounded bg-tint-2 px-1.5 py-0.5 text-[10px] font-medium uppercase text-muted">{t.demo}</span>
             )}
             {mine && (
-              <span className="rounded bg-cyan-500/20 px-1.5 py-0.5 text-[10px] font-medium uppercase text-cyan-300">{t.mine}</span>
+              <span className="rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium uppercase text-accent">{t.mine}</span>
             )}
           </div>
-          <p
-            className={`flex items-center gap-1 text-sm ${
-              restored ? "text-emerald-300" : service === "water" ? "text-cyan-300" : "text-amber-300"
-            }`}
-          >
-            <Icon name="clock" size={14} /> {timeText}
+          <p className="flex items-center gap-1 text-sm" style={colorVar(o)}>
+            {restored ? <Icon name="checkCircle" size={14} /> : <Icon name="clock" size={14} />}
+            {statusLine(t, o, now)}
           </p>
-          {o.note && !editing && <p className="mt-1 break-words text-sm text-slate-400">“{o.note}”</p>}
-          <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-slate-500">
+          {o.note && !editing && <p className="mt-1 break-words text-sm text-muted">“{o.note}”</p>}
+          <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-subtle">
             <span className="flex items-center gap-1">
-              <Icon name="users" size={13} /> {o.confirm_count} {t.confirmations}
+              <Icon name="users" size={14} /> {o.confirm_count} {t.confirmations}
             </span>
             {zoneCount > 1 && (
-              <span className="flex items-center gap-1 text-violet-300">
-                <Icon name="layers" size={13} /> {t.zoneWith(zoneCount)}
+              <span className="flex items-center gap-1 text-muted">
+                <Icon name="layers" size={14} /> {t.zoneWith(zoneCount)}
               </span>
             )}
           </div>
@@ -665,7 +723,7 @@ function OutageItem({
               src={photoUrl(o.photo_path)}
               alt={t.photoAlt}
               loading="lazy"
-              className="h-14 w-14 shrink-0 rounded-xl object-cover ring-1 ring-white/10"
+              className="h-14 w-14 shrink-0 rounded-xl object-cover ring-1 ring-line"
             />
           </a>
         )}
@@ -678,7 +736,7 @@ function OutageItem({
             onChange={(e) => setEditPlace(e.target.value)}
             maxLength={80}
             placeholder={t.placePh}
-            className="w-full rounded-xl border border-white/10 bg-black/30 px-3 py-1.5 text-sm outline-none focus:border-cyan-400"
+            className="w-full rounded-xl border border-line bg-field px-3 py-1.5 text-sm outline-none focus:border-accent"
           />
           <textarea
             value={editNote}
@@ -686,7 +744,7 @@ function OutageItem({
             maxLength={280}
             rows={2}
             placeholder={t.notePh}
-            className="w-full resize-none rounded-xl border border-white/10 bg-black/30 px-3 py-1.5 text-sm outline-none focus:border-cyan-400"
+            className="w-full resize-none rounded-xl border border-line bg-field px-3 py-1.5 text-sm outline-none focus:border-accent"
           />
           <div className="flex gap-2">
             <button
@@ -694,11 +752,11 @@ function OutageItem({
                 const ok = await onSave({ place_label: editPlace.trim() || null, note: editNote.trim() || null });
                 if (ok) setEditing(false);
               }}
-              className="flex-1 rounded-xl bg-cyan-600 px-2 py-1.5 text-sm font-semibold hover:bg-cyan-500"
+              className="flex-1 rounded-xl bg-fg px-2 py-1.5 text-sm font-medium text-bg hover:opacity-90"
             >
               {t.save}
             </button>
-            <button onClick={() => setEditing(false)} className="flex-1 rounded-xl bg-white/10 px-2 py-1.5 text-sm hover:bg-white/20">
+            <button onClick={() => setEditing(false)} className="flex-1 rounded-xl bg-tint-2 px-2 py-1.5 text-sm hover:bg-tint-3">
               {t.cancel}
             </button>
           </div>
@@ -710,17 +768,12 @@ function OutageItem({
           {!mine && (
             <button
               onClick={stop(() => onVote("confirm"))}
-              className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-white/10 px-2 py-1.5 text-sm font-medium hover:bg-white/20"
+              className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-tint-2 px-2 py-1.5 text-sm font-medium hover:bg-tint-3"
             >
               <Icon name="plus" size={15} /> {t.meToo}
             </button>
           )}
-          <button
-            onClick={stop(() => (mine ? onMarkBack() : onVote("restored")))}
-            className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-emerald-500/25 px-2 py-1.5 text-sm font-medium text-emerald-300 hover:bg-emerald-500/40"
-          >
-            <Icon name="checkCircle" size={15} /> {t.itsBack}
-          </button>
+          <ResolveButton t={t} o={o} onClick={stop(() => (mine ? onMarkBack() : onVote("restored")))} />
         </div>
       )}
 
@@ -732,12 +785,12 @@ function OutageItem({
               setEditNote(o.note ?? "");
               setEditing(true);
             })}
-            className="flex items-center gap-1 text-slate-400 hover:text-white"
+            className="flex items-center gap-1 text-muted hover:text-fg"
           >
-            <Icon name="edit" size={13} /> {t.edit}
+            <Icon name="edit" size={14} /> {t.edit}
           </button>
-          <button onClick={stop(onDelete)} className="flex items-center gap-1 text-red-400/80 hover:text-red-300">
-            <Icon name="trash" size={13} /> {t.delete}
+          <button onClick={stop(onDelete)} className="flex items-center gap-1 text-[var(--cat-fire)] hover:opacity-80">
+            <Icon name="trash" size={14} /> {t.delete}
           </button>
         </div>
       )}
@@ -748,6 +801,8 @@ function OutageItem({
 function ReportForm({
   t,
   busy,
+  category,
+  setCategory,
   placeLabel,
   note,
   photo,
@@ -760,13 +815,15 @@ function ReportForm({
 }: {
   t: Dict;
   busy: boolean;
+  category: CategoryId | null;
+  setCategory: (c: CategoryId) => void;
   placeLabel: string;
   note: string;
   photo: File | null;
   setPlaceLabel: (v: string) => void;
   setNote: (v: string) => void;
   setPhoto: (f: File | null) => void;
-  onReport: (s: Service) => void;
+  onReport: () => void;
   onLocate: () => void;
   onCancel: () => void;
 }) {
@@ -776,70 +833,100 @@ function ReportForm({
   }, [preview]);
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-4 pb-6 md:pt-4">
-      <div className="flex items-center justify-between">
-        <h2 className="text-base font-bold">{t.whatsOut}</h2>
-        <button onClick={onCancel} className="flex items-center gap-1 text-sm text-slate-400 hover:text-white">
-          <Icon name="close" size={15} /> {t.cancel}
-        </button>
-      </div>
-      <p className="flex flex-wrap items-center gap-1 text-xs text-slate-400">
-        <Icon name="pin" size={14} className="text-red-400" /> {t.pinHelp}
-        <button onClick={onLocate} className="flex items-center gap-1 font-medium text-cyan-400 underline">
-          <Icon name="locate" size={13} /> {t.useMyLocation}
-        </button>
-      </p>
-      <input
-        value={placeLabel}
-        onChange={(e) => setPlaceLabel(e.target.value)}
-        maxLength={80}
-        placeholder={t.placePh}
-        className="rounded-xl border border-white/10 bg-black/30 px-3 py-2 text-sm outline-none focus:border-cyan-400"
-      />
-      <textarea
-        value={note}
-        onChange={(e) => setNote(e.target.value)}
-        maxLength={280}
-        rows={2}
-        placeholder={t.notePh}
-        className="resize-none rounded-xl border border-white/10 bg-black/30 px-3 py-2 text-sm outline-none focus:border-cyan-400"
-      />
-      {preview ? (
-        <div className="flex items-center gap-3">
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img src={preview} alt={t.photoAlt} className="h-14 w-14 rounded-xl object-cover ring-1 ring-white/10" />
-          <button onClick={() => setPhoto(null)} className="flex items-center gap-1 text-xs text-slate-400 hover:text-white">
-            <Icon name="close" size={13} /> {t.removePhoto}
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 pb-3 md:pt-4">
+        <div className="flex items-center justify-between">
+          <h2 className="text-base font-semibold">{t.whatsHappening}</h2>
+          <button onClick={onCancel} className="flex items-center gap-1 text-sm text-muted hover:text-fg">
+            <Icon name="close" size={15} /> {t.cancel}
           </button>
         </div>
-      ) : (
-        <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-dashed border-white/15 px-3 py-2 text-sm text-slate-400 hover:border-white/30 hover:text-slate-200">
-          <Icon name="camera" size={16} /> {t.addPhoto}
-          <input
-            type="file"
-            accept="image/jpeg,image/png,image/webp"
-            className="sr-only"
-            onChange={(e) => setPhoto(e.target.files?.[0] ?? null)}
-          />
-        </label>
-      )}
-      <div className="grid grid-cols-2 gap-3">
-        <button
-          disabled={busy}
-          onClick={() => onReport("water")}
-          className="flex items-center justify-center gap-2 rounded-2xl bg-cyan-400 py-4 text-lg font-bold text-slate-950 shadow-lg hover:bg-cyan-300 disabled:opacity-50"
-        >
-          <Icon name="water" size={22} /> {t.water}
-        </button>
-        <button
-          disabled={busy}
-          onClick={() => onReport("power")}
-          className="flex items-center justify-center gap-2 rounded-2xl bg-amber-400 py-4 text-lg font-bold text-slate-950 shadow-lg hover:bg-amber-300 disabled:opacity-50"
-        >
-          <Icon name="power" size={22} /> {t.power}
-        </button>
+        <p className="flex flex-wrap items-center gap-1 text-xs text-muted">
+          <Icon name="pin" size={14} /> {t.pinHelp}
+          <button onClick={onLocate} className="flex items-center gap-1 font-medium text-accent underline-offset-2 hover:underline">
+            <Icon name="locate" size={14} /> {t.useMyLocation}
+          </button>
+        </p>
+
+        {GROUPS.map((g) => (
+          <section key={g}>
+            <h3 className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-subtle">{t.groups[g]}</h3>
+            <div className="grid grid-cols-3 gap-1.5">
+              {CATEGORY_IDS.filter((id) => CATEGORIES[id].group === g).map((id) => {
+                const on = category === id;
+                return (
+                  <button
+                    key={id}
+                    onClick={() => setCategory(id)}
+                    aria-pressed={on}
+                    style={{ "--c": `var(--cat-${id})` } as CSSProperties}
+                    className={`flex flex-col items-center gap-1 rounded-xl border px-1 py-2 text-center text-[11px] leading-tight transition ${
+                      on
+                        ? "border-[var(--c)] bg-tint-2 text-fg"
+                        : "border-line bg-tint text-muted hover:bg-tint-2 hover:text-fg"
+                    }`}
+                  >
+                    <Icon name={CATEGORIES[id].icon} size={22} className="text-[var(--c)]" />
+                    {t.cats[id].label}
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+        ))}
+
+        <input
+          value={placeLabel}
+          onChange={(e) => setPlaceLabel(e.target.value)}
+          maxLength={80}
+          placeholder={t.placePh}
+          className="w-full rounded-xl border border-line bg-field px-3 py-2 text-sm outline-none focus:border-accent"
+        />
+        <textarea
+          value={note}
+          onChange={(e) => setNote(e.target.value)}
+          maxLength={280}
+          rows={2}
+          placeholder={t.notePh}
+          className="w-full resize-none rounded-xl border border-line bg-field px-3 py-2 text-sm outline-none focus:border-accent"
+        />
+        {preview ? (
+          <div className="flex items-center gap-3">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src={preview} alt={t.photoAlt} className="h-14 w-14 rounded-xl object-cover ring-1 ring-line" />
+            <button onClick={() => setPhoto(null)} className="flex items-center gap-1 text-xs text-muted hover:text-fg">
+              <Icon name="close" size={14} /> {t.removePhoto}
+            </button>
+          </div>
+        ) : (
+          <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-dashed border-line px-3 py-2 text-sm text-muted hover:text-fg">
+            <Icon name="camera" size={16} /> {t.addPhoto}
+            <input
+              type="file"
+              accept="image/jpeg,image/png,image/webp"
+              className="sr-only"
+              onChange={(e) => setPhoto(e.target.files?.[0] ?? null)}
+            />
+          </label>
+        )}
       </div>
-      <p className="text-[11px] text-slate-500">{t.noSignup}</p>
+
+      <div className="border-t border-line px-4 pb-4 pt-3">
+        <button
+          disabled={busy || !category}
+          onClick={onReport}
+          className="flex w-full items-center justify-center gap-2 rounded-xl bg-fg py-3 text-sm font-semibold text-bg transition hover:opacity-90 disabled:opacity-40"
+        >
+          {category ? (
+            <>
+              <Icon name={CATEGORIES[category].icon} size={18} /> {t.sendReport(t.cats[category].label)}
+            </>
+          ) : (
+            t.pickCategory
+          )}
+        </button>
+        <p className="mt-1.5 text-center text-[11px] text-subtle">{t.noSignup}</p>
+      </div>
     </div>
   );
 }

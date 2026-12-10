@@ -39,3 +39,6 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# worker de MapLibre (se copia en predev/prebuild)
+/public/maplibre/

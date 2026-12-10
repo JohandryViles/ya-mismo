@@ -1,16 +1,19 @@
 "use client";
 
 import "maplibre-gl/dist/maplibre-gl.css";
-import maplibregl, { type GeoJSONSource, type Map as MLMap, type StyleSpecification } from "maplibre-gl";
+import * as maplibregl from "maplibre-gl";
+import type { GeoJSONSource, Map as MLMap, StyleSpecification } from "maplibre-gl";
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { Outage } from "@/lib/supabase";
-import type { Dict } from "@/lib/i18n";
+import type { Dict, Theme } from "@/lib/i18n";
+import { categoryColor, categoryOf } from "@/lib/categories";
 import {
   BUILDINGS_LAYER,
   ESRI_IMAGERY,
   LABEL_LAYERS,
   OFM_DARK,
+  OFM_LIGHT,
   buildingsLayer,
   findVectorSource,
   satelliteStyle,
@@ -18,11 +21,19 @@ import {
 } from "@/lib/mapStyles";
 import Icon from "./Icon";
 
+// El worker se publica en /public/maplibre (ver scripts/copy-maplibre-worker.mjs)
+maplibregl.setWorkerUrl(`/maplibre/maplibre-gl-worker-${maplibregl.getVersion()}.mjs`);
+
 export const MANTA: [number, number] = [-80.722, -0.957]; // [lng, lat]
 const INTRO_START: [number, number] = [-62, -14]; // Sudamérica
-const CLUSTER_THRESHOLD = 150;
+const CLUSTER_THRESHOLD = 150; // puntos en pantalla
+const CLUSTER_BELOW_ZOOM = 10; // vista global / regional: burbujas en vez de pines apilados
 const SRC = "ym-outages";
-const COLORS = { water: "#22d3ee", power: "#fbbf24", restored: "#34d399" };
+/** Colores para capas de MapLibre (no leen variables CSS). */
+const LAYER_COLORS: Record<Theme, { bubble: string; stroke: string; text: string; point: string; buildings: string; buildingsOpacity: number }> = {
+  dark: { bubble: "rgba(10,14,20,0.8)", stroke: "#8fc1d1", text: "#e7e9ec", point: "#8fc1d1", buildings: "#5b6b80", buildingsOpacity: 0.7 },
+  light: { bubble: "rgba(255,255,255,0.9)", stroke: "#3e7d92", text: "#151a21", point: "#3e7d92", buildings: "#c9ced6", buildingsOpacity: 0.85 },
+};
 
 export type MapApi = {
   flyTo(lat: number, lng: number, zoom?: number): void;
@@ -55,8 +66,9 @@ function probeEsri(): Promise<boolean> {
   });
 }
 
-function styleFor(id: MapStyleId): StyleSpecification | string {
-  return id === "satellite" ? satelliteStyle() : OFM_DARK;
+function styleFor(id: MapStyleId, theme: Theme): StyleSpecification | string {
+  if (id === "satellite") return satelliteStyle();
+  return theme === "light" ? OFM_LIGHT : OFM_DARK;
 }
 
 /** Deja espacio para la barra superior y el panel (lateral en portátil, hoja inferior en móvil). */
@@ -72,21 +84,24 @@ function toGeoJSON(list: Outage[]): GeoJSON.FeatureCollection<GeoJSON.Point> {
       type: "Feature",
       id: o.id,
       geometry: { type: "Point", coordinates: [o.lng, o.lat] },
-      properties: { id: o.id, kind: o.status === "restored" ? "restored" : o.service },
+      properties: { id: o.id },
     })),
   };
 }
 
 export function MarkerBadge({ o, selected }: { o: Outage; selected: boolean }) {
   const restored = o.status === "restored";
-  const kind = restored ? "restored" : (o.service as "water" | "power");
+  const cat = categoryOf(o.service);
   const n = o.confirm_count;
   const size = Math.round(36 + (Math.min(Math.max(n - 1, 0), 9) * 16) / 9); // 36 px (1) → 52 px (10+)
   return (
-    <div className={`ym-pin ym-${kind}${selected ? " is-selected" : ""}`} style={{ "--s": `${size}px` } as CSSProperties}>
+    <div
+      className={`ym-pin${restored ? " ym-restored" : ""}${selected ? " is-selected" : ""}`}
+      style={{ "--s": `${size}px`, "--c": categoryColor(o.service, restored) } as CSSProperties}
+    >
       {!restored && <span className="ym-ring" />}
       <span className="ym-badge">
-        <Icon name={restored ? "restored" : kind} size={Math.round(size * 0.52)} />
+        <Icon name={restored ? "restored" : cat.icon} size={Math.round(size * 0.52)} />
       </span>
       {n > 1 && <span className="ym-count">{n}</span>}
       <span className="ym-tip" />
@@ -96,6 +111,7 @@ export function MarkerBadge({ o, selected }: { o: Outage; selected: boolean }) {
 
 export default function MapView({
   t,
+  theme,
   outages,
   selectedId,
   onSelect,
@@ -104,6 +120,7 @@ export default function MapView({
   controls,
 }: {
   t: Dict;
+  theme: Theme;
   outages: Outage[];
   selectedId: string | null;
   onSelect: (o: Outage | null) => void;
@@ -115,6 +132,7 @@ export default function MapView({
   const navRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<MLMap | null>(null);
   const styleRef = useRef<MapStyleId>("satellite");
+  const themeRef = useRef<Theme>(theme);
   const introRef = useRef(false);
   const markersRef = useRef(new Map<string, { marker: maplibregl.Marker; el: HTMLElement }>());
   const outagesRef = useRef(outages);
@@ -154,9 +172,9 @@ export default function MapView({
       const flat = initial === "light";
       setIs3d(!flat);
 
-      map = new maplibregl.Map({
+      const m = new maplibregl.Map({
         container: containerRef.current,
-        style: styleFor(initial),
+        style: styleFor(initial, themeRef.current),
         center: reduced ? MANTA : INTRO_START,
         zoom: reduced ? 15.2 : 1.6,
         pitch: reduced && !flat ? 60 : 0,
@@ -165,8 +183,8 @@ export default function MapView({
         maxZoom: 19,
         attributionControl: { compact: true },
       });
-      mapRef.current = map;
-      const m = map;
+      map = m;
+      mapRef.current = m;
 
       // Brújula con inclinación, dentro de nuestra columna de controles
       nav = new maplibregl.NavigationControl({ visualizePitch: true, showZoom: true });
@@ -253,6 +271,7 @@ export default function MapView({
       m.addSource(SRC, { type: "geojson", data: toGeoJSON(outagesRef.current), cluster: true, clusterRadius: 48, clusterMaxZoom: 16 });
     }
     const visibility = clusterRef.current ? "visible" : "none";
+    const c = LAYER_COLORS[themeRef.current];
     const glyphs = !!m.getStyle().glyphs;
     if (!m.getLayer("ym-clusters")) {
       m.addLayer({
@@ -262,8 +281,8 @@ export default function MapView({
         filter: ["has", "point_count"],
         layout: { visibility },
         paint: {
-          "circle-color": "rgba(10,14,20,0.78)",
-          "circle-stroke-color": "#22d3ee",
+          "circle-color": c.bubble,
+          "circle-stroke-color": c.stroke,
           "circle-stroke-width": 2,
           "circle-radius": ["step", ["get", "point_count"], 18, 20, 24, 100, 32],
         },
@@ -275,7 +294,7 @@ export default function MapView({
           source: SRC,
           filter: ["has", "point_count"],
           layout: { visibility, "text-field": ["get", "point_count_abbreviated"], "text-font": ["Noto Sans Regular"], "text-size": 13 },
-          paint: { "text-color": "#ffffff" },
+          paint: { "text-color": c.text },
         });
       }
       m.addLayer({
@@ -286,8 +305,8 @@ export default function MapView({
         layout: { visibility },
         paint: {
           "circle-radius": 7,
-          "circle-color": ["match", ["get", "kind"], "water", COLORS.water, "power", COLORS.power, COLORS.restored],
-          "circle-stroke-color": "#0a0e14",
+          "circle-color": c.point,
+          "circle-stroke-color": c.bubble,
           "circle-stroke-width": 2,
         },
       });
@@ -301,7 +320,8 @@ export default function MapView({
     const sources = m.getStyle().sources as Record<string, { type: string; url?: string }>;
     const src = findVectorSource(sources);
     if (!src) return;
-    const layer = id === "satellite" ? buildingsLayer(src, "#ffffff", 0.25) : buildingsLayer(src, "#64748b", 0.75);
+    const c = LAYER_COLORS[themeRef.current];
+    const layer = id === "satellite" ? buildingsLayer(src, "#ffffff", 0.25) : buildingsLayer(src, c.buildings, c.buildingsOpacity);
     const firstSymbol = m.getStyle().layers.find((l) => l.type === "symbol")?.id;
     m.addLayer(layer as maplibregl.AddLayerObject, firstSymbol);
   }
@@ -309,7 +329,7 @@ export default function MapView({
   function updateClusterMode(m: MLMap) {
     const b = m.getBounds();
     const inView = outagesRef.current.reduce((n, o) => (b.contains([o.lng, o.lat]) ? n + 1 : n), 0);
-    const next = inView > CLUSTER_THRESHOLD;
+    const next = inView > CLUSTER_THRESHOLD || m.getZoom() < CLUSTER_BELOW_ZOOM;
     if (next !== clusterRef.current) {
       clusterRef.current = next;
       setClusterMode(next);
@@ -381,7 +401,6 @@ export default function MapView({
     if (changed) {
       const next = Array.from(markers, ([id, { el }]) => [id, el] as [string, HTMLElement]);
       // Los elementos DOM de los marcadores son el destino de los portals de React
-      // eslint-disable-next-line react-hooks/set-state-in-effect
       setMarkerEls(next);
     }
     requestAnimationFrame(() => updateClusterMode(m));
@@ -422,10 +441,19 @@ export default function MapView({
     if (prev !== "satellite" && next !== "satellite") {
       addBuildings(m); // mismo estilo dark: solo cambian los edificios
     } else {
-      m.setStyle(styleFor(next), { diff: false });
+      m.setStyle(styleFor(next, themeRef.current), { diff: false });
     }
     m.easeTo({ pitch: flat ? 0 : 60, bearing: flat ? 0 : m.getBearing(), duration: 800 });
   }
+
+  // Cambio de tema: el mapa vectorial pasa de dark a positron (el satélite no cambia)
+  useEffect(() => {
+    const m = mapRef.current;
+    if (themeRef.current === theme) return;
+    themeRef.current = theme;
+    if (!m || !loaded || styleRef.current === "satellite") return;
+    m.setStyle(styleFor(styleRef.current, theme), { diff: false });
+  }, [theme, loaded]);
 
   function toggle3d() {
     const m = mapRef.current;
@@ -443,22 +471,23 @@ export default function MapView({
   }
 
   const byId = new Map(outages.map((o) => [o.id, o]));
-  const styles: { id: MapStyleId; icon: "satellite" | "night" | "map2d"; label: string }[] = [
+  const styles: { id: MapStyleId; icon: "satellite" | "night" | "sun" | "map2d"; label: string }[] = [
     ...(satelliteOk ? [{ id: "satellite" as const, icon: "satellite" as const, label: t.styleSatellite }] : []),
-    { id: "night", icon: "night", label: t.styleNight },
+    { id: "night", icon: theme === "light" ? "sun" : "night", label: theme === "light" ? t.styleVectorLight : t.styleVectorDark },
     { id: "light", icon: "map2d", label: t.styleLight },
   ];
 
   return (
     <div className="absolute inset-0">
-      <div ref={containerRef} className="absolute inset-0" />
+      {/* MapLibre fuerza position: relative en su contenedor: se dimensiona con h-full/w-full */}
+      <div ref={containerRef} className="h-full w-full" />
       {!loaded && <div className="ym-skeleton absolute inset-0" aria-hidden />}
 
       {/* Columna de controles flotantes */}
       <div className="ym-controls absolute z-[5] flex flex-col items-end gap-2">
         {controls}
         <button onClick={globalView} className="ym-glass ym-ctrl" aria-label={t.globalView} title={t.globalView}>
-          <Icon name="globe" size={20} className="text-cyan-300" />
+          <Icon name="globe" size={20} className="text-accent" />
           <span className="hidden md:inline">{t.globalView}</span>
         </button>
         <button
@@ -467,7 +496,7 @@ export default function MapView({
           aria-label={is3d ? t.view2d : t.view3d}
           title={is3d ? t.view2d : t.view3d}
         >
-          <Icon name={is3d ? "map2d" : "cube"} size={20} className="text-cyan-300" />
+          <Icon name={is3d ? "map2d" : "cube"} size={20} className="text-accent" />
           <span className="text-xs font-bold">{is3d ? "2D" : "3D"}</span>
         </button>
         <div ref={navRef} className="ym-nav" />
@@ -481,7 +510,7 @@ export default function MapView({
               title={s.label}
               onClick={() => changeStyle(s.id)}
               className={`flex h-9 w-9 items-center justify-center rounded-xl transition ${
-                styleId === s.id ? "bg-cyan-400/20 text-cyan-300" : "text-slate-300 hover:bg-white/10"
+                styleId === s.id ? "bg-accent-soft text-accent" : "text-muted hover:bg-tint-2"
               }`}
             >
               <Icon name={s.icon} size={20} />
