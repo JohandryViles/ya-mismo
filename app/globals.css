@@ -26,8 +26,8 @@ body {
   align-items: center;
   justify-content: center;
   border-radius: 9999px;
-  font-size: var(--fs);
   line-height: 1;
+  color: #fff;
 }
 .ym-marker .ym-core {
   position: relative;
@@ -53,6 +53,11 @@ body {
 .ym-power .ym-core { background: #b45309; }
 .ym-power .ym-halo { background: var(--power); }
 .ym-restored { opacity: 0.55; }
+.ym-cluster .ym-core { font-weight: 800; font-size: 15px; background: #1e293b; }
+.ym-cluster.ym-water .ym-core { background: #0369a1; }
+.ym-cluster.ym-power .ym-core { background: #b45309; }
+.ym-cluster.ym-mixed .ym-core { background: linear-gradient(135deg, #0369a1 50%, #b45309 50%); }
+.ym-cluster.ym-mixed .ym-halo { background: #a78bfa; }
 .ym-restored .ym-core { background: #15803d; }
 .ym-restored .ym-halo { display: none; }
 
@@ -86,4 +91,9 @@ body {
   .ym-sheet[data-expanded="false"] {
     transform: translateY(calc(100% - 150px));
   }
+}
+
+/* Tiñe el mapa gris de Esri hacia el azul marino de la interfaz */
+.leaflet-tile-pane {
+  filter: brightness(0.8) sepia(0.35) hue-rotate(185deg) saturate(1.8);
 }
