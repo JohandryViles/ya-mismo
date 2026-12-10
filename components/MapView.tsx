@@ -207,7 +207,8 @@ export default function MapView({
       m.on("touchstart", cancelIntro);
       m.on("wheel", cancelIntro);
 
-      m.once("load", () => {
+      // La intro arranca apenas el estilo está listo (no espera a que carguen todos los tiles)
+      m.once("style.load", () => {
         setLoaded(true);
         m.setPadding(viewPadding());
         if (!reduced) {
