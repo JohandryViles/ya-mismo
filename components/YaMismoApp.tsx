@@ -279,6 +279,8 @@ export default function YaMismoApp() {
     if (!window.confirm(t.confirmDelete)) return;
     const { error } = await supabase.from("outages").delete().eq("id", o.id);
     if (error) return toast.error(errorMessage(error, t));
+    // La foto se borra después del reporte; si falla, el reporte ya no la referencia.
+    if (o.photo_path) await supabase.storage.from(BUCKET).remove([o.photo_path]);
     setOutages((prev) => prev.filter((p) => p.id !== o.id));
     toast.success(t.deleted);
   }

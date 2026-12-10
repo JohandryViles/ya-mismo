@@ -36,10 +36,10 @@ Ya Mismo was born in Manta, Ecuador, but it works in any city with unreliable ut
 ### Supabase features used
 | Feature | How it is used |
 |---|---|
-| **Database + RLS** | `outages` and `outage_votes` tables. RLS policies plus column-level `GRANT`s mean clients can't touch counters, `user_id` or `is_demo`. Triggers handle vote counting, the 2-vote consensus, `restored_at` and the anti-spam limit (5 reports / 10 min). |
+| **Database + RLS** | `outages` and `outage_votes` tables. RLS policies plus column-level `GRANT`s mean clients can't touch counters, `user_id` or `is_demo`. Triggers handle vote counting, the 2-vote consensus, `restored_at` and the anti-spam limit (5 reports / 10 min). A **pg_cron** job resets the demo data every 15 min so it never goes stale. |
 | **Anonymous Auth** | `signInAnonymously()` runs lazily on the first report or vote. There is no login wall. |
 | **Realtime** | `postgres_changes` on `public.outages` (INSERT, UPDATE, DELETE) updates the map, the list and the counters instantly and shows toasts. |
-| **Storage** | Public `outage-photos` bucket. Uploads are limited to `<user_id>/…` by a storage policy, and photos are resized to JPEG in the browser. |
+| **Storage** | Public `outage-photos` bucket. Users can only upload to and delete from their own `<user_id>/…` folder, photos are resized to JPEG in the browser, and a photo is deleted together with its report. |
 | **Edge Functions** | `feed`: a public JSON feed of active outages within a bbox. It is open data for municipalities, media and NGOs. |
 
 ### Open data feed
@@ -56,7 +56,7 @@ No key is needed. CORS is open, and results are cached for 30 s.
 3. Watch the laptop: the marker, the counter and a toast appear instantly.
 4. Tap **"A mí también"** or **"Ya volvió"** on a report from another device.
 
-> **Note:** reports with the **"Ejemplo"** / **"Sample"** badge are demo data (`is_demo = true`), so the map isn't empty on first visit.
+> **Note:** reports with the **"Ejemplo"** / **"Sample"** badge are demo data (`is_demo = true`), so the map isn't empty on first visit. They reset every 15 minutes.
 
 ### Run locally
 ```bash
@@ -98,7 +98,7 @@ Nace en Manta (Ecuador), pero sirve para cualquier ciudad con servicios intermit
 3. En el portátil, el marcador, el contador y el aviso aparecen al instante.
 4. Desde otro dispositivo, toca **"A mí también"** o **"Ya volvió"** en un reporte.
 
-> **Aclaración:** los reportes con la insignia **"Ejemplo"** son datos demo (`is_demo = true`), para que el mapa no se vea vacío la primera vez.
+> **Aclaración:** los reportes con la insignia **"Ejemplo"** son datos demo (`is_demo = true`), para que el mapa no se vea vacío la primera vez. Se reinician cada 15 minutos.
 
 La tabla **Supabase features used** y la documentación del feed de datos abiertos están en la sección en inglés.
 
